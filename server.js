@@ -1,5 +1,5 @@
 // ==========================================
-// 🚀 קובץ השרת הראשי המלא (Google TTS לפי טלפון משתמש + היזכרות בשיחות עבר)
+// 🚀 קובץ השרת הראשי המלא (לוגים מפורטים + Google TTS לפי טלפון + היזכרות לפי נושא)
 // ==========================================
 
 const express = require("express");
@@ -77,6 +77,7 @@ setInterval(() => {
     if (session.lastActive && now - session.lastActive > 10 * 60 * 1000) {
       if (session.timer) clearTimeout(session.timer);
       conversationHistory.delete(phone);
+      console.log(`🧹 [Session Cleanup] נוקתה סשן ישן עבור ${phone}`);
     }
   }
 }, 60 * 60 * 1000);
@@ -103,62 +104,79 @@ function sendYemotTtsResponse(res, text, returnFolder = "1") {
     .replace(/\s+/g, " ")
     .trim();
   res.set("Content-Type", "text/plain; charset=utf-8");
-  console.log(`🟡 [Response] שולח פקודת הקראת טקסט לימות המשיח (גיבוי): t-${clean}`);
+  console.log(`🟡 [Response TTS] שולח לימות המשיח (תיקייה /${returnFolder}): t-${clean}`);
   return res.send(`id_list_message=t-${clean}&go_to_folder=/${returnFolder}`);
 }
 
 function sendYemotFileResponse(res, folderNumber = "1", fileName = "000", returnFolder = "1") {
   res.set("Content-Type", "text/plain; charset=utf-8");
   const command = `id_list_message=l-/${folderNumber}.f-${fileName}&go_to_folder=/${returnFolder}`;
-  console.log(`🟢 [Response] שולח פקודת השמעת WAV לימות המשיח: ${command}`);
+  console.log(`🟢 [Response File] שולח לימות המשיח (חזרה ל-/${returnFolder}): ${command}`);
   return res.send(command);
 }
 
 function convertToYemotWav(inputPath, outputPath) {
+  const start = Date.now();
   return new Promise((resolve, reject) => {
-    const command = ffmpeg(inputPath)
+    console.log(`🎚️ [FFmpeg] מתחיל המרה: ${path.basename(inputPath)} -> ${path.basename(outputPath)}`);
+    ffmpeg(inputPath)
       .noVideo()
       .audioCodec("pcm_s16le")
       .audioChannels(1)
       .audioFrequency(8000)
       .format("wav")
-      .on("end", resolve)
-      .on("error", reject);
-
-    command.save(outputPath);
+      .on("end", () => {
+        console.log(`✅ [FFmpeg] ההמרה הסתיימה תוך ${Date.now() - start}ms`);
+        resolve();
+      })
+      .on("error", (err) => {
+        console.error(`❌ [FFmpeg Error] כשל בהמרה (${Date.now() - start}ms):`, err.message || err);
+        reject(err);
+      })
+      .save(outputPath);
   });
 }
 
 async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolder = "1") {
+  const stepStart = Date.now();
   const uniqueId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const rawFilePath = path.join(__dirname, `temp_raw_${fileBaseName}_${uniqueId}.mp3`);
   const convertedFilePath = path.join(__dirname, `temp_converted_${fileBaseName}_${uniqueId}.wav`);
   const remoteFileName = `${fileBaseName}.wav`;
 
   const safeText = String(text || "").trim();
-  console.log(`🎙️ [Google-TTS] מייצר שמע עבור ${remoteFileName}, אורך טקסט: ${safeText.length} תווים...`);
+  console.log(`🎙️ [Google-TTS] שלב 1/3: בקשת שמע עבור ${remoteFileName} (${safeText.length} תווים, תיקייה ${targetFolder})`);
 
   try {
-    const googleTtsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(safeText)}&tl=he&client=tw-ob`;
+    if (!safeText) {
+      throw new Error("Empty text passed to Google TTS");
+    }
 
+    const googleTtsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(safeText)}&tl=he&client=tw-ob`;
+    const ttsStart = Date.now();
     const response = await axios.get(googleTtsUrl, {
       responseType: "arraybuffer",
       headers: { "User-Agent": "Mozilla/5.0" },
       timeout: 15000
     });
+    console.log(`📥 [Google-TTS] התקבל MP3 תוך ${Date.now() - ttsStart}ms | גודל: ${response.data?.byteLength || 0} bytes`);
 
     if (!response.data || response.data.byteLength === 0) {
       throw new Error("Google TTS returned an empty audio file");
     }
 
     fs.writeFileSync(rawFilePath, Buffer.from(response.data));
+
+    console.log(`🎙️ [Google-TTS] שלב 2/3: המרת שמע ל-WAV טלפוני...`);
     await convertToYemotWav(rawFilePath, convertedFilePath);
 
     const stat = fs.statSync(convertedFilePath);
+    console.log(`📄 [WAV Check] קובץ ${path.basename(convertedFilePath)} מוכן | גודל: ${stat.size} bytes`);
     if (!stat.size || stat.size < 44) {
       throw new Error(`Converted WAV is empty or invalid (${stat.size} bytes)`);
     }
 
+    console.log(`🎙️ [Google-TTS] שלב 3/3: מעלה ${remoteFileName} לימות המשיח...`);
     const form = new FormData();
     form.append("file", fs.createReadStream(convertedFilePath), {
       filename: remoteFileName,
@@ -171,14 +189,16 @@ async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolde
       path: uploadPath
     }).toString()}`;
 
+    const uploadStart = Date.now();
     const uploadRes = await axios.post(uploadUrl, form, {
       headers: form.getHeaders(),
       timeout: 30000,
       maxBodyLength: Infinity,
       maxContentLength: Infinity
     });
+    console.log(`📬 [Yemot Upload] תגובה תוך ${Date.now() - uploadStart}ms:`, uploadRes.data);
 
-    if (uploadRes.data?.messageCode) {
+    if (uploadRes.data?.messageCode && String(uploadRes.data.messageCode) !== "0") {
       throw new Error(`Yemot upload error ${uploadRes.data.messageCode}: ${uploadRes.data.message || "unknown error"}`);
     }
 
@@ -186,17 +206,17 @@ async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolde
       throw new Error(`Yemot did not confirm the uploaded file: ${JSON.stringify(uploadRes.data)}`);
     }
 
-    console.log(`✅ [Yemot] קובץ ${remoteFileName} הועלה בהצלחה ל-${uploadPath}`);
+    console.log(`✅ [Google-TTS Done] הועלה בהצלחה (${Date.now() - stepStart}ms סה"כ): ${uploadRes.data.path || uploadPath}`);
     return true;
   } catch (err) {
-    console.error("❌ [Google-TTS] שגיאה ביצירה / המרה / העלאה:", err.message || err);
+    console.error(`❌ [Google-TTS Fail] נכשל אחרי ${Date.now() - stepStart}ms:`, err.response?.data || err.message || err);
     return false;
   } finally {
     for (const filePath of [rawFilePath, convertedFilePath]) {
       try {
         if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
       } catch (cleanupError) {
-        console.warn("⚠️ [Google-TTS] לא הצלחתי למחוק קובץ זמני:", cleanupError.message);
+        console.warn("⚠️ [Cleanup Temp] כשל במחיקת קובץ זמני:", cleanupError.message);
       }
     }
   }
@@ -208,6 +228,7 @@ const callGeminiSimple = async (model, payload, geminiApiKey) => {
 };
 
 async function downloadAndUploadToYemot(targetInput, token, fileBaseName, targetFolder = "1") {
+  const stepStart = Date.now();
   const uniqueId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const tempMp3Path = path.join(__dirname, `temp_song_${fileBaseName}_${uniqueId}.mp3`);
   const tempWavPath = path.join(__dirname, `temp_song_${fileBaseName}_${uniqueId}.wav`);
@@ -222,6 +243,7 @@ async function downloadAndUploadToYemot(targetInput, token, fileBaseName, target
       if (match && match[1]) videoUrl = `https://www.youtube.com/watch?v=${match[1]}`;
     }
 
+    console.log(`🎵 [Song] מתחיל הורדה עבור ${remoteFileName} מ: ${videoUrl}`);
     const response = await axios.post(
       "https://api.cobalt.tools/",
       { url: videoUrl, audioFormat: "mp3", isAudioOnly: true },
@@ -274,26 +296,29 @@ async function downloadAndUploadToYemot(targetInput, token, fileBaseName, target
       maxContentLength: Infinity
     });
 
-    if (uploadRes.data?.messageCode) {
+    console.log(`📬 [Song Upload] תגובה תוך ${Date.now() - stepStart}ms:`, uploadRes.data);
+
+    if (uploadRes.data?.messageCode && String(uploadRes.data.messageCode) !== "0") {
       throw new Error(`Yemot upload error ${uploadRes.data.messageCode}: ${uploadRes.data.message || "unknown error"}`);
     }
 
     return Boolean(uploadRes.data && (uploadRes.data.path || uploadRes.data.size));
   } catch (err) {
-    console.error("❌ [Song] שגיאה בהורדה / המרה / העלאה:", err.response?.data || err.message || err);
+    console.error(`❌ [Song Fail] נכשל אחרי ${Date.now() - stepStart}ms:`, err.response?.data || err.message || err);
     return false;
   } finally {
     for (const filePath of [tempMp3Path, tempWavPath]) {
       try {
         if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
       } catch (cleanupError) {
-        console.warn("⚠️ [Song] לא הצלחתי למחוק קובץ זמני:", cleanupError.message);
+        console.warn("⚠️ [Song Cleanup] כשל במחיקת קובץ זמני:", cleanupError.message);
       }
     }
   }
 }
 
 const handleAudioRequest = async (req, res) => {
+  const reqStart = Date.now();
   try {
     const params = { ...req.query, ...req.body };
     const token = params.token || params.TOKEN || params.ApiToken || params.SessionToken || process.env.YM_API_TOKEN;
@@ -301,22 +326,32 @@ const handleAudioRequest = async (req, res) => {
     const isAdminUser = userPhone === ADMIN_PHONE;
     const targetReturnFolder = "1";
     const audioTargetFolder = process.env.TARGET_AUDIO_FOLDER || "1";
+    const callId = params.ApiCallId || params.ApiYFCallId;
+    const callerAudioId = buildCallerAudioId(userPhone, callId);
 
-    if (!token) return sendYemotTtsResponse(res, "שגיאת אימות טוקן חסר", targetReturnFolder);
-    if (!checkRateLimit(userPhone)) return sendYemotTtsResponse(res, "חרגת ממספר הפניות המותר", targetReturnFolder);
+    console.log(`📞 [Incoming] שיחה מ-${userPhone} | callId=${callId || "none"} | audioId=${callerAudioId} | keys=${Object.keys(params).join(",")}`);
+
+    if (!token) {
+      console.warn("⚠️ [Auth] חסר טוקן ימות המשיח");
+      return sendYemotTtsResponse(res, "שגיאת אימות טוקן חסר", targetReturnFolder);
+    }
+    if (!checkRateLimit(userPhone)) {
+      console.warn(`⚠️ [RateLimit] חריגת קצב עבור ${userPhone}`);
+      return sendYemotTtsResponse(res, "חרגת ממספר הפניות המותר", targetReturnFolder);
+    }
 
     const isBanned = !isAdminUser && (await supabase.isUserBanned(userPhone));
     if (isBanned) {
+      console.warn(`🚫 [Banned] משתמש חסום: ${userPhone}`);
       return sendYemotTtsResponse(res, config.bannedUserResponse, targetReturnFolder);
     }
 
-    const callId = params.ApiCallId || params.ApiYFCallId;
     const secondaryFolder = params.SHL || "1";
     const primaryFolder = params.SHM || "2";
     const requestedModel = params.MODEL || params.model;
-    const callerAudioId = buildCallerAudioId(userPhone, callId);
 
     if (callId && processedCalls.has(callId)) {
+      console.log(`🔁 [Duplicate CallId] מדלג על קריאה כפולה עבור callId=${callId}`);
       res.set("Content-Type", "text/plain; charset=utf-8");
       return res.send(`go_to_folder=/${targetReturnFolder}`);
     }
@@ -380,6 +415,8 @@ const handleAudioRequest = async (req, res) => {
     const openRouterKeys = Array.from(parsedOpenRouterKeys);
     const deepgramApiKey = parsedDeepgram.trim();
 
+    console.log(`🔑 [Keys] Gemini=${geminiKeys.length} | OpenAI=${openAIKeys.length} | OpenRouter=${openRouterKeys.length} | Deepgram=${deepgramApiKey ? "OK" : "MISSING"}`);
+
     let audioBuffer = null;
     const possiblePaths = [
       `ivr2:/1/last.wav`,
@@ -401,17 +438,24 @@ const handleAudioRequest = async (req, res) => {
         const audioResponse = await axios.get(downloadUrl, { responseType: "arraybuffer", timeout: 8000 });
         if (audioResponse.data && audioResponse.data.length > 0) {
           audioBuffer = Buffer.from(audioResponse.data);
-          console.log(`📁 [Audio] נמצא קובץ הקלטה תקין בנתיב: ${cleanPath}`);
+          console.log(`📁 [DownloadFile] הצלחה מנתיב: ${cleanPath} (${audioBuffer.byteLength} bytes)`);
           break;
         }
-      } catch (err) {}
+      } catch (err) {
+        console.log(`▫️ [DownloadFile] ניסיון נכשל בנתיב ${cleanPath}: ${err.response?.status || err.message}`);
+      }
     }
 
-    if (!audioBuffer) return sendYemotTtsResponse(res, "לא נמצאה הקלטה תקינה אנא הקלט שוב", targetReturnFolder);
+    if (!audioBuffer) {
+      console.warn("⚠️ [DownloadFile] לא נמצא קובץ הקלטה תקין באף נתיב");
+      return sendYemotTtsResponse(res, "לא נמצאה הקלטה תקינה אנא הקלט שוב", targetReturnFolder);
+    }
 
     let transcribedText = "";
     if (deepgramApiKey) {
+      const sttStart = Date.now();
       try {
+        console.log(`🎧 [Deepgram] שולח אודיו (${audioBuffer.byteLength} bytes) לתמלול...`);
         const dgResponse = await axios.post(
           `https://api.deepgram.com/v1/listen?language=${userSession.language}&model=nova-3&smart_format=true`,
           audioBuffer,
@@ -421,10 +465,16 @@ const handleAudioRequest = async (req, res) => {
           }
         );
         transcribedText = (dgResponse.data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || "").trim();
-      } catch (err) {}
+        console.log(`✅ [Deepgram] תמלול הושלם תוך ${Date.now() - sttStart}ms: "${transcribedText}"`);
+      } catch (err) {
+        console.error(`❌ [Deepgram Error] כשל בתמלול (${Date.now() - sttStart}ms):`, err.response?.data || err.message || err);
+      }
+    } else {
+      console.warn("⚠️ [Deepgram] חסר DEEPGRAM_API_KEY");
     }
 
     if (!transcribedText || transcribedText.length < 1) {
+      console.warn("⚠️ [STT Empty] תמלול ריק — מחזיר בקשה לדבר ברור יותר");
       return sendYemotTtsResponse(
         res,
         userSession.language === "en" ? "Please speak clearly" : "אנא דבר יותר לאט וברור",
@@ -432,7 +482,6 @@ const handleAudioRequest = async (req, res) => {
       );
     }
 
-    console.log(`🗣️ [STT] טקסט מתומלל עבור ${userPhone}: "${transcribedText}"`);
     const normalizedTranscription = normalizeText(transcribedText);
 
     if (userSession.isAdminAuthenticated && config.adminLogoutTriggers.some((t) => normalizedTranscription.includes(t))) {
@@ -489,7 +538,9 @@ const handleAudioRequest = async (req, res) => {
         ]);
         if (savedName) userSession.userName = savedName;
         if (savedCity) userSession.userCity = savedCity;
-      } catch (err) {}
+      } catch (err) {
+        console.warn("⚠️ [Supabase Profile] כשל בשליפת שם/עיר:", err.message || err);
+      }
     }
 
     if (config.resetTriggers.some((t) => normalizedTranscription.includes(t))) {
@@ -515,23 +566,25 @@ const handleAudioRequest = async (req, res) => {
 
     if (isRecallRequested) {
       const keywords = extractTopicKeywords(transcribedText);
+      console.log(`🔎 [Topic Recall] זוהתה שאלת היזכרות | מילות נושא: [${keywords.join(", ")}]`);
       const matchedRows = typeof supabase.searchConversationsByTopic === "function"
         ? await supabase.searchConversationsByTopic(userPhone, keywords, 14, 5)
         : [];
-      previousContext = {
-        isTopicRecall: true,
-        matchedRows
-      };
+      console.log(`📚 [Topic Recall] נמצאו ${matchedRows.length} שיחות תואמות`);
+      previousContext = { isTopicRecall: true, matchedRows };
     } else if (isSummaryRequested) {
       try {
         const recentLogs = typeof supabase.getRecentConversations === "function"
           ? await supabase.getRecentConversations(userPhone, 7, 25)
           : await supabase.getAllConversationsForToday(userPhone);
+        console.log(`🗂️ [Summary] נשלפו ${recentLogs?.length || 0} רשומות לסיכום`);
         if (recentLogs && recentLogs.length > 0) {
           const formattedHistory = recentLogs.map((l) => `שאלה: "${l.question}" | תשובה: "${l.answer}"`).join("\n");
           previousContext = { isFullSummary: true, summaryText: formattedHistory };
         }
-      } catch (err) {}
+      } catch (err) {
+        console.warn("⚠️ [Summary] כשל בשליפת היסטוריה:", err.message || err);
+      }
     } else {
       try {
         const lastConv = await supabase.getLatestConversationForToday(userPhone);
@@ -573,15 +626,18 @@ const handleAudioRequest = async (req, res) => {
       for (let k = 0; k < geminiKeys.length; k++) {
         if (finalAnswerText) break;
         for (const model of geminiModels) {
+          const mStart = Date.now();
           try {
+            console.log(`🤖 [Gemini] מנסה ${model} (מפתח #${k + 1})...`);
             const response = await callGeminiSimple(model, payload, geminiKeys[k]);
             if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) {
               finalAnswerText = response.data.candidates[0].content.parts[0].text;
               usedModelName = `gemini (${model})`;
+              console.log(`✅ [Gemini] הצליח עם ${model} תוך ${Date.now() - mStart}ms`);
               break;
             }
           } catch (err) {
-            console.warn(`⚠️ [Gemini] נכשל במודל ${model} (מפתח ${k + 1}):`, err.response?.data?.error?.message || err.message);
+            console.warn(`⚠️ [Gemini] נכשל ${model} (מפתח #${k + 1}, ${Date.now() - mStart}ms):`, err.response?.data?.error?.message || err.message);
           }
         }
       }
@@ -590,7 +646,9 @@ const handleAudioRequest = async (req, res) => {
     if (!finalAnswerText && openAIKeys.length > 0) {
       for (const oaKey of openAIKeys) {
         if (finalAnswerText) break;
+        const oaStart = Date.now();
         try {
+          console.log("🤖 [OpenAI] מנסה gpt-4o-mini...");
           const oaResponse = await axios.post(
             "https://api.openai.com/v1/chat/completions",
             {
@@ -602,10 +660,11 @@ const handleAudioRequest = async (req, res) => {
           if (oaResponse?.data?.choices?.[0]?.message?.content) {
             finalAnswerText = oaResponse.data.choices[0].message.content;
             usedModelName = "openai (gpt-4o-mini)";
+            console.log(`✅ [OpenAI] הצליח תוך ${Date.now() - oaStart}ms`);
             break;
           }
         } catch (e) {
-          console.warn("⚠️ [OpenAI] נכשל:", e.response?.data?.error?.message || e.message);
+          console.warn(`⚠️ [OpenAI] נכשל (${Date.now() - oaStart}ms):`, e.response?.data?.error?.message || e.message);
         }
       }
     }
@@ -613,7 +672,9 @@ const handleAudioRequest = async (req, res) => {
     if (!finalAnswerText && openRouterKeys.length > 0) {
       for (const orKey of openRouterKeys) {
         if (finalAnswerText) break;
+        const orStart = Date.now();
         try {
+          console.log("🤖 [OpenRouter] מנסה openrouter/auto...");
           const orResponse = await axios.post(
             "https://openrouter.ai/api/v1/chat/completions",
             {
@@ -625,26 +686,32 @@ const handleAudioRequest = async (req, res) => {
           if (orResponse?.data?.choices?.[0]?.message?.content) {
             finalAnswerText = orResponse.data.choices[0].message.content;
             usedModelName = "openrouter (auto-free)";
+            console.log(`✅ [OpenRouter] הצליח תוך ${Date.now() - orStart}ms`);
             break;
           }
         } catch (e) {
-          console.error("❌ [OpenRouter] שגיאה בפנייה ל-OpenRouter:", e.response?.data || e.message);
+          console.error(`❌ [OpenRouter] נכשל (${Date.now() - orStart}ms):`, e.response?.data || e.message);
         }
       }
     }
 
     if (!finalAnswerText) {
+      console.error("❌ [AI All Failed] כל מנועי ה-AI נכשלו");
       finalAnswerText = "אני לא יכול לענות כרגע הגעת למכסה היומית אנא נסה שוב מאוחר יותר";
     }
+
+    console.log(`💬 [Answer Ready] מודל: ${usedModelName} | אורך: ${finalAnswerText.length} תווים | זמן ביניים: ${Date.now() - reqStart}ms`);
 
     supabase.logConversation(userPhone, transcribedText, finalAnswerText, usedModelName, userSession.userName, userSession.userCity).catch(() => {});
 
     if (finalAnswerText.includes("PLAY_SONG:")) {
       const songTarget = finalAnswerText.split("PLAY_SONG:")[1].trim();
       const success = await downloadAndUploadToYemot(songTarget, token, callerAudioId, audioTargetFolder);
-      return success
-        ? sendYemotFileResponse(res, audioTargetFolder, callerAudioId, targetReturnFolder)
-        : sendYemotTtsResponse(res, "אני לא הצלחתי להוריד את השיר מצטער", targetReturnFolder);
+      if (success) {
+        console.log(`🏁 [Request Complete] שיר הושמע עבור ${userPhone} תוך ${Date.now() - reqStart}ms`);
+        return sendYemotFileResponse(res, audioTargetFolder, callerAudioId, targetReturnFolder);
+      }
+      return sendYemotTtsResponse(res, "אני לא הצלחתי להוריד את השיר מצטער", targetReturnFolder);
     }
 
     userSession.history.push({ role: "user", content: transcribedText });
@@ -654,12 +721,14 @@ const handleAudioRequest = async (req, res) => {
 
     const ttsSuccess = await generateAndUploadGoogleTts(finalAnswerText, token, callerAudioId, audioTargetFolder);
     if (ttsSuccess) {
+      console.log(`🏁 [Request Complete] קובץ TTS מוכן עבור ${userPhone} תוך ${Date.now() - reqStart}ms`);
       return sendYemotFileResponse(res, audioTargetFolder, callerAudioId, targetReturnFolder);
     }
 
+    console.warn(`⚠️ [TTS Fallback] נופל להקראת טקסט רגילה עבור ${userPhone}`);
     return sendYemotTtsResponse(res, finalAnswerText, targetReturnFolder);
   } catch (error) {
-    console.error("❌ [Server Error]:", error);
+    console.error(`❌ [Server Fatal Error] (${Date.now() - reqStart}ms):`, error);
     return sendYemotTtsResponse(res, "אני מתנצל חלה שגיאה במערכת אנא נסה שנית", "1");
   }
 };
