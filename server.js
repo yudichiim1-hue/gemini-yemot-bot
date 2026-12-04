@@ -23,6 +23,7 @@ const prompts = require("./prompts");
 const supabase = require("./supabase");
 
 const app = express();
+app.set("trust proxy", true);
 
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 app.use(express.json({ limit: "50mb" }));
@@ -1038,18 +1039,11 @@ const handleAudioRequestCore = async (req, res) => {
       setTimeout(() => processedCalls.delete(callId), 10000);
     }
 
-    const possiblePaths = [
-      `ivr2:/1/last.wav`,
-      `ivr2:/2/last.wav`,
-      `ivr2:/3/last.wav`,
-      params.path,
-      params.Path,
-      params.file,
-      params.File,
-      params.ApiPath,
-      `ivr2:/${secondaryFolder}/last.wav`,
-      `ivr2:/${primaryFolder}/last.wav`
-    ].filter(Boolean);
+    // ההקלטה נשלפת רק מהנתיב שימות המשיח שלחה בבקשה, בלי ניסיונות בתיקיות אחרות
+    const sentRecordingPath = [params.path, params.Path, params.ApiPath]
+      .map((v) => String(v || ""))
+      .find((v) => /^ivr2:\/[^\/\s][^\/]*\/[^\/]+$/.test(v) && !v.includes(".."));
+    const possiblePaths = sentRecordingPath ? [sentRecordingPath] : [];
 
     // בדיקת חסימה, טעינת סשן שמור והורדת ההקלטה אינם תלויים זה בזה, ולכן רצים במקביל
     const cachedSession = conversationHistory.get(userPhone);
@@ -1498,8 +1492,9 @@ const handleAudioRequestCore = async (req, res) => {
     const needsSearch = settings.search_enabled !== false && config.searchKeywords.some((word) => ` ${normalizedTranscription} `.includes(` ${normalizeText(word)} `));
 
     if (geminiKeys.length > 0) {
-      const effectiveModel = settings.primary_model || requestedModel;
-      const geminiModels = [...new Set([effectiveModel, GEMINI_DEFAULT_MODEL].filter(Boolean))];
+      const GEMINI_ALLOWED_MODELS = [GEMINI_DEFAULT_MODEL];
+      const effectiveModel = GEMINI_ALLOWED_MODELS.includes(settings.primary_model) ? settings.primary_model : GEMINI_DEFAULT_MODEL;
+      const geminiModels = [effectiveModel];
       const geminiContents = [
         { role: "user", parts: [{ text: systemInstruction }] },
         { role: "model", parts: [{ text: "Understood." }] }
@@ -1534,7 +1529,7 @@ const handleAudioRequestCore = async (req, res) => {
     }
 
     if (!finalAnswerText && openAIKeys.length > 0) {
-      for (const oaKey of openAIKeys) {
+      for (const oaKey of (process.env.OPENAI_ENABLED === "true" ? openAIKeys : [])) {
         if (finalAnswerText || Date.now() - reqStart > aiBudget) break;
         const oaStart = Date.now();
         try {
@@ -1672,7 +1667,13 @@ function isAuthorized(req) {
 
 const handleAudioRequest = async (req, res) => {
   if (!isAuthorized(req)) {
-    console.warn(`🚫 [Auth] קריאה לא מאושרת מ-${req.ip}`);
+    // אבחון בלי לחשוף סודות: אורך וטביעת SHA-256 קצרה של מה שהתקבל ושל מה שצפוי
+    const fp = (v) => crypto.createHash("sha256").update(String(v)).digest("hex").slice(0, 8);
+    const given = String(req.query?.secret || req.query?.webhook_secret || "");
+    const params = Object.keys(req.query || {}).join(",") || "-";
+    console.warn(`🚫 [Auth] קריאה לא מאושרת מ-${req.ip} | ${given
+      ? `secret שהתקבל: אורך ${given.length}, טביעה ${fp(given)}`
+      : "לא נשלח secret בכתובת"} | צפוי: אורך ${WEBHOOK_SECRET.length}, טביעה ${WEBHOOK_SECRET ? fp(WEBHOOK_SECRET) : "חסר"} | פרמטרים: ${params}`);
     return res.status(403).type("text/plain").send("forbidden");
   }
   try {
