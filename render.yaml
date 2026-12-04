@@ -2,5 +2,36 @@ services:
   - type: web
     name: gemini-yemot-bot
     env: node
+    plan: starter
     buildCommand: npm install
     startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: YM_API_TOKEN
+        sync: false
+      - key: ADMIN_PHONE
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: OPENAI_API_KEYS
+        sync: false
+      - key: OPENROUTER_API_KEYS
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: YTDLP_COOKIES_FILE
+        value: /etc/secrets/cookies.txt
+      - key: TARGET_AUDIO_FOLDER
+        value: "1"
