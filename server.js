@@ -736,17 +736,93 @@ async function respondWithSpeech(res, text, lang, token, fileBaseName, targetFol
   return sendYemotTtsResponse(res, text, returnFolder);
 }
 
+// ---------- זמן, תאריך, ברכה, וחירום ----------
+// התאמה לביטויים שלמים בתוך משפט
+function containsAnyPhrase(norm, phrases) {
+  return phrases.some((p) => ` ${norm} `.includes(` ${normalizeText(p)} `));
+}
+
+const ISRAEL_TZ = "Asia/Jerusalem";
+const HEB_ONES = ["", "אחת", "שתיים", "שלוש", "ארבע", "חמש", "שש", "שבע", "שמונה", "תשע"];
+const HEB_TEENS = ["עשר", "אחת עשרה", "שתיים עשרה", "שלוש עשרה", "ארבע עשרה", "חמש עשרה", "שש עשרה", "שבע עשרה", "שמונה עשרה", "תשע עשרה"];
+const HEB_TENS = ["", "", "עשרים", "שלושים", "ארבעים", "חמישים"];
+
+// מספר בעברית מדוברת, לשימוש בדיבור: 0 עד 59
+function hebrewNumber(n) {
+  if (n === 0) return "אפס";
+  if (n < 10) return HEB_ONES[n];
+  if (n < 20) return HEB_TEENS[n - 10];
+  const tens = HEB_TENS[Math.floor(n / 10)];
+  const ones = n % 10;
+  return ones ? `${tens} ו${HEB_ONES[ones]}` : tens;
+}
+
+function israelParts(now = new Date()) {
+  const parts = {};
+  for (const p of new Intl.DateTimeFormat("en-GB", { timeZone: ISRAEL_TZ, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", hour12: false }).formatToParts(now)) {
+    parts[p.type] = Number(p.value);
+  }
+  return parts;
+}
+
+function spokenTimeNow() {
+  const { hour, minute } = israelParts();
+  const h12 = hour % 12 || 12;
+  const period = hour >= 5 && hour < 12 ? "בבוקר" : hour >= 12 && hour < 17 ? "בצהריים" : hour >= 17 && hour < 21 ? "בערב" : "בלילה";
+  return `השעה ${hebrewNumber(h12)}${minute ? ` ו${hebrewNumber(minute)} דקות` : ""} ${period}`;
+}
+
+function spokenDateNow() {
+  const now = new Date();
+  const { day, month, year } = israelParts(now);
+  const monthName = new Intl.DateTimeFormat("he-IL", { timeZone: ISRAEL_TZ, month: "long" }).format(now);
+  return `היום ${hebrewNumber(day)} ב${monthName} ${year}`;
+}
+
+function spokenWeekdayNow() {
+  const weekday = new Intl.DateTimeFormat("he-IL", { timeZone: ISRAEL_TZ, weekday: "long" }).format(new Date());
+  return `היום ${weekday}`;
+}
+
+// ברכה לפי שעה, עם שם המשתמש (אם אישר שמירה), והשאלה האחרונה שלו אם הייתה לפני יותר משעה
+async function buildGreeting(phone, session) {
+  const { hour } = israelParts();
+  const part = hour >= 5 && hour < 12 ? "בוקר טוב" : hour >= 12 && hour < 17 ? "צהריים טובים" : hour >= 17 && hour < 22 ? "ערב טוב" : "לילה טוב";
+  const name = session.userName ? ` ${session.userName}` : "";
+  let last = "";
+  const rows = await supabase.getRecentConversations(phone, 30, 1);
+  const row = rows[rows.length - 1];
+  if (row?.question && row.created_at && Date.now() - new Date(row.created_at).getTime() > 60 * 60 * 1000) {
+    last = ` בפעם שעברה שאלת: ${String(row.question).slice(0, 60)}.`;
+  }
+  return `${part}${name}.${last}`;
+}
+
+// מזהה מצב חירום לפי ביטויים נפוצים. מחזיר את הנוסח שיש להשמיע, או null
+function emergencyReply(norm) {
+  const triggers = [
+    "בסכנה", "אני בסכנה", "מדמם", "מדממת", "נדקרתי", "נדקר", "נפצעתי", "פצוע", "פצועה",
+    "תאונה", "שריפה", "מישהו פורץ", "פורץ לבית", "מכה אותי", "אלימות", "מאיים עלי",
+    "להתאבד", "אני רוצה למות", "לא רוצה לחיות", "לסיים את החיים", "לפגוע בעצמי"
+  ].map(normalizeText);
+  if (!triggers.some((t) => norm.includes(t))) return null;
+  return "נשמע שאתה במצב קשה. אם אתה בסכנה עכשיו, התקשר מיד ל-101 לאמבולנס, ל-100 למשטרה או ל-102 לכיבוי. לתמיכה רגשית אפשר לפנות לערן בטלפון 1201 בכל שעה. אני מערכת קולית ולא יכול להחליף עזרה אנושית. אם אתה רוצה, תספר לי מה קורה";
+}
+
 const CONSENT_QUESTION = "לפני שנתחיל, השיחות שלנו נשמרות במערכת כדי שאזכור אותך ואוכל לענות על שאלות על שיחות קודמות. אפשר למחוק את הנתונים בכל עת על ידי שתאמר מחק את הזיכרון שלי. האם אתה מאשר שמירת נתונים? אמור כן או לא";
 const consentPending = new Map();
 
 // מזהה תשובה כן או לא לפי מילים שלמות. לא מזוהה מחזיר null
 function parseConsentAnswer(norm) {
-  // הרשימות עוברות אותו נירמול כמו התמלול (למשל ן הופך ל-נ), אחרת "כן" לא יזוהה
-  const NO_WORDS = ["לא", "אל", "מסרב", "מסרבת"].map(normalizeText);
-  const YES_WORDS = ["כן", "מאשר", "מאשרת", "מסכים", "מסכימה", "אישור", "בסדר", "אוקי", "אשר"].map(normalizeText);
+  // הרשימות עוברות אותו נירמול כמו התמלול (ן הופך ל-נ), ומותרת טעות של אות אחת במילים ארוכות מ-2 אותיות
+  const NO_WORDS = ["לא", "אל", "לאא", "מסרב", "מסרבת", "no", "nope", "nah"].map(normalizeText);
+  const YES_WORDS = ["כן", "כנ", "כ", "בטח", "מאשר", "מאשרת", "מסכים", "מסכימה", "אישור", "אשר", "בסדר", "אוקי", "אוקיי", "נכון", "ברור", "כמובן", "יאללה", "yes", "yeah", "yep", "ok", "okay", "sure"].map(normalizeText);
   const words = norm.split(" ").filter(Boolean);
-  if (words.some((w) => NO_WORDS.includes(w))) return "no";
-  if (words.some((w) => YES_WORDS.includes(w))) return "yes";
+  const matches = (list) => words.some((w) => list.some((k) => w === k || (k.length >= 3 && w.length >= 3 && levenshtein(w, k) <= 1)));
+  const no = matches(NO_WORDS);
+  const yes = matches(YES_WORDS);
+  if (no && !yes) return "no";
+  if (yes && !no) return "yes";
   return null;
 }
 
@@ -1080,7 +1156,7 @@ const handleAudioRequestCore = async (req, res) => {
       try {
         console.log(`🎧 [Deepgram] שולח אודיו (${audioBuffer.byteLength} bytes) לתמלול...`);
         const dgResponse = await axios.post(
-          `https://api.deepgram.com/v1/listen?language=${userSession.language}&model=nova-3&smart_format=true${userSession.isAdminAuthenticated ? ADMIN_KEYTERMS.map((k) => `&keyterm=${encodeURIComponent(k)}`).join("") : ""}`,
+          `https://api.deepgram.com/v1/listen?language=${userSession.language}&model=nova-3&smart_format=true${userSession.isAdminAuthenticated ? ADMIN_KEYTERMS.map((k) => `&keyterm=${encodeURIComponent(k)}`).join("") : ""}${consentPending.has(userPhone) ? ["כן", "לא", "מאשר"].map((k) => `&keyterm=${encodeURIComponent(k)}`).join("") : ""}`,
           audioBuffer,
           {
             headers: { Authorization: `Token ${deepgramApiKey}`, "Content-Type": "audio/wav" },
@@ -1098,6 +1174,9 @@ const handleAudioRequestCore = async (req, res) => {
 
     if (!transcribedText || transcribedText.length < 1) {
       console.warn("⚠️ [STT Empty] תמלול ריק — מחזיר בקשה לדבר ברור יותר");
+      if (consentPending.has(userPhone)) {
+        return sendYemotTtsResponse(res, "לא שמעתי. אמור כן כדי לאשר שמירת נתונים, או לא", targetReturnFolder);
+      }
       return sendYemotTtsResponse(
         res,
         userSession.language === "en" ? "Please speak clearly" : "אנא דבר יותר לאט וברור",
@@ -1108,6 +1187,13 @@ const handleAudioRequestCore = async (req, res) => {
     const normalizedTranscription = normalizeText(transcribedText);
 
     // שער הסכמה: בלי אישור שמירת נתונים לא מעבדים כלום ולא שומרים כלום
+    // חירום קודם לכל: בלי שמירה, בלי AI, ובלי שער הסכמה
+    const emergency = emergencyReply(normalizedTranscription);
+    if (emergency) {
+      console.warn(`🚨 [Emergency] זוהה מצב חירום עבור ${userPhone}`);
+      return sendYemotTtsResponse(res, emergency, targetReturnFolder);
+    }
+
     const consentStatus = await supabase.getConsent(userPhone);
     if (consentStatus !== "accepted") {
       if (!consentPending.has(userPhone)) {
@@ -1252,6 +1338,18 @@ const handleAudioRequestCore = async (req, res) => {
       if (!saved) return sendYemotTtsResponse(res, "עוד לא התחלנו תרגול אנגלית. אמור תתרגל איתי אנגלית", targetReturnFolder);
       const lessonName = ENGLISH_LESSONS[saved.lesson_index || 0] || "";
       return sendYemotTtsResponse(res, `אתה בשיעור ${(saved.lesson_index || 0) + 1}, ${lessonName}. ${summarizeProgress(saved.level, saved.mistakes || {})}`, targetReturnFolder);
+    }
+
+    // ---- שעה, תאריך ויום: מחושבים בשרת לפי שעון ישראל, בלי לקרוא למודל ----
+    const shortQuestion = normalizedTranscription.split(" ").filter(Boolean).length <= 5;
+    if (shortQuestion && containsAnyPhrase(normalizedTranscription, ["מה השעה", "כמה השעה", "מה הזמן", "מה השעה עכשיו", "כמה השעה עכשיו"])) {
+      return sendYemotTtsResponse(res, spokenTimeNow(), targetReturnFolder);
+    }
+    if (shortQuestion && containsAnyPhrase(normalizedTranscription, ["מה התאריך", "איזה תאריך", "מה התאריך היום", "מה היום בתאריך"])) {
+      return sendYemotTtsResponse(res, spokenDateNow(), targetReturnFolder);
+    }
+    if (shortQuestion && containsAnyPhrase(normalizedTranscription, ["איזה יום היום", "איזה יום זה", "מה היום", "מה יום היום"])) {
+      return sendYemotTtsResponse(res, spokenWeekdayNow(), targetReturnFolder);
     }
 
     // ---- מזג אוויר לפי העיר השמורה, או עיר שנאמרה באותה בקשה ----
@@ -1506,6 +1604,16 @@ const handleAudioRequestCore = async (req, res) => {
       }
     }
     finalAnswerText = finalAnswerText.replace(/PLAY_SONG\S*/gi, "").trim() || finalAnswerText;
+
+    if (!userSession.greeted) {
+      userSession.greeted = true;
+      try {
+        const greeting = await buildGreeting(userPhone, userSession);
+        if (greeting) finalAnswerText = `${greeting} ${finalAnswerText}`;
+      } catch (err) {
+        console.warn("⚠️ [Greeting]", err.message);
+      }
+    }
 
     if (settings.announcement && settings.announcement.text && userSession.seenAnnouncement !== settings.announcement.id) {
       userSession.seenAnnouncement = settings.announcement.id;
