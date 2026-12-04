@@ -32,6 +32,8 @@ const processedCalls = new Map();
 const conversationHistory = new Map();
 const requestLimits = new Map();
 const AI_BUDGET_MS = 22000;
+// המודל הברירת מחדל. מודלי 2.5 הוצאו משימוש למשתמשים חדשים
+const GEMINI_DEFAULT_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 
 const RECALL_STOP_WORDS = new Set([
   "אתה", "זוכר", "זוכרת", "שאתמול", "אתמול", "היום", "שלשום", "היה", "היתה", "הייתה",
@@ -208,7 +210,7 @@ function concatWavFiles(files, outputPath) {
   });
 }
 
-async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolder = "1") {
+async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolder = "1", lang = "he") {
   const stepStart = Date.now();
   const uniqueId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const convertedFilePath = path.join(__dirname, `temp_converted_${fileBaseName}_${uniqueId}.wav`);
@@ -233,7 +235,7 @@ async function generateAndUploadGoogleTts(text, token, fileBaseName, targetFolde
       tempFiles.push(rawPath, partPath);
       partWavFiles.push(partPath);
 
-      const googleTtsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunks[i])}&tl=he&client=tw-ob`;
+      const googleTtsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunks[i])}&tl=${lang}&client=tw-ob`;
       const response = await axios.get(googleTtsUrl, {
         responseType: "arraybuffer",
         headers: { "User-Agent": "Mozilla/5.0" },
@@ -577,7 +579,174 @@ function registerAdminFail(phone) {
   adminFails.set(phone, f);
 }
 
-const ADMIN_HELP_TEXT = "הפקודות: סטטיסטיקה, שיחות אחרונות ואחריהן ארבע ספרות, שגיאות אחרונות, סטטוס שירותים, חסום מספר, בטל חסימה, מחק זיכרון, כבה או הפעל שירים, כבה או הפעל חיפוש, מצב תחזוקה, בטל מצב תחזוקה, הודעה לכולם, בטל הודעה, החלף למודל מהיר, החלף למודל חכם, החלף למודל אוטומטי, צא ממצב מנהל";
+// מרחק עריכה בין שתי מילים: כמה החלפות/הוספות/מחיקות צריך כדי להפוך אחת לשנייה
+function levenshtein(a, b) {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+// מזהה ביטוי גם כשהתמלול טעה באות אחת (במילים של 4 אותיות ומעלה)
+function fuzzyIncludes(norm, phrase) {
+  if (norm.includes(phrase)) return true;
+  const words = norm.split(" ").filter(Boolean);
+  const target = phrase.split(" ").filter(Boolean);
+  if (!target.length || words.length < target.length) return false;
+  const close = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && levenshtein(a, b) <= 1);
+  for (let i = 0; i <= words.length - target.length; i++) {
+    if (target.every((w, k) => close(words[i + k], w))) return true;
+  }
+  return false;
+}
+
+// מילות מפתח שמעדיפים ש-Deepgram ישמע נכון כשמנהל מחובר
+const ADMIN_KEYTERMS = [
+  "סטטיסטיקה", "שיחות אחרונות", "שגיאות אחרונות", "סטטוס שירותים", "חסום מספר",
+  "שחרר מספר", "מחק זיכרון", "מצב תחזוקה", "הודעה לכולם", "הפעל שירים", "כבה שירים",
+  "צא ממצב מנהל", "עזרה"
+];
+
+// ---------- מזג אוויר (Open-Meteo, בלי מפתח) ----------
+const WEATHER_CODES = {
+  0: "בהיר", 1: "בהיר בחלקו", 2: "מעונן חלקית", 3: "מעונן", 45: "ערפל", 48: "ערפל",
+  51: "טפטוף קל", 53: "טפטוף", 55: "טפטוף חזק", 61: "גשם קל", 63: "גשם", 65: "גשם חזק",
+  71: "שלג קל", 73: "שלג", 75: "שלג כבד", 80: "ממטרים קלים", 81: "ממטרים", 82: "ממטרים חזקים",
+  95: "סופת רעמים", 96: "סופת רעמים עם ברד", 99: "סופת רעמים עם ברד חזק"
+};
+
+async function getWeatherText(city) {
+  const geo = await axios.get("https://geocoding-api.open-meteo.com/v1/search", {
+    params: { name: city, count: 1, language: "he", format: "json" },
+    timeout: 6000
+  });
+  const place = geo.data?.results?.[0];
+  if (!place) return `לא מצאתי את העיר ${city}. נסה לומר את השם בצורה אחרת`;
+
+  const forecast = await axios.get("https://api.open-meteo.com/v1/forecast", {
+    params: {
+      latitude: place.latitude,
+      longitude: place.longitude,
+      current: "temperature_2m,apparent_temperature,weather_code",
+      timezone: "Asia/Jerusalem"
+    },
+    timeout: 6000
+  });
+  const now = forecast.data?.current;
+  if (!now) return "לא הצלחתי לקבל את מזג האוויר כרגע";
+  const condition = WEATHER_CODES[now.weather_code] || "מצב לא ידוע";
+  return `ב${place.name} יש כעת ${Math.round(now.temperature_2m)} מעלות, מרגיש כמו ${Math.round(now.apparent_temperature)}, ${condition}`;
+}
+
+// ---------- מורה אנגלית ----------
+const PRACTICE_WEAKNESS_ADVICE = {
+  tense: "זמנים של פעלים, במיוחד עבר והווה",
+  articles: "השימוש ב a ו the",
+  prepositions: "מילות יחס כמו in on at",
+  "word order": "סדר המילים בתוך משפט",
+  vocabulary: "אוצר מילים בסיסי",
+  pronunciation: "הגייה",
+  agreement: "התאמה בין נושא לפועל",
+  other: "דקדוק כללי"
+};
+
+// מבקש מהמודל תשובה מובנית ב-JSON: תשובה קולית, רמה משוערת, וטעויות
+async function callPracticeTutor({ key, systemInstruction, history, userText }) {
+  const contents = [
+    ...history.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+    { role: "user", parts: [{ text: userText }] }
+  ];
+  const response = await axios.post(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_DEFAULT_MODEL}:generateContent`,
+    {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+      generationConfig: { responseMimeType: "application/json" }
+    },
+    { headers: { "Content-Type": "application/json", "x-goog-api-key": key }, timeout: 15000 }
+  );
+  const raw = (response.data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("").trim();
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return { reply: raw, level: null, mistakes: [] };
+  }
+}
+
+const ENGLISH_LESSONS = [
+  "greetings and introducing yourself: my name is, I am from",
+  "numbers and telling the time",
+  "present simple for daily routines: I wake up at seven",
+  "present simple questions and negatives: do you, does she, I do not",
+  "there is and there are: describing a room",
+  "food and ordering in a restaurant: I would like, can I have",
+  "past simple with regular verbs: I walked, I played",
+  "past simple with irregular verbs: I went, I saw, I ate",
+  "directions and places: next to, opposite, turn left",
+  "future with going to: I am going to travel",
+  "comparatives and superlatives: bigger than, the best",
+  "present perfect: I have been to, I have never",
+  "phone conversations: can I speak to, hold on please"
+];
+
+// המורה מנהל את השיעור: הוא נותן את התרגיל הבא בעצמו, והתלמיד לא בוחר נושא
+function buildPracticeInstruction(practice) {
+  const lessonNumber = practice.lessonIndex + 1;
+  const lesson = ENGLISH_LESSONS[practice.lessonIndex] || "free conversation practice at the student level";
+  const weak = Object.entries(practice.mistakeCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([type]) => PRACTICE_WEAKNESS_ADVICE[type] || type)
+    .join(", ") || "none yet";
+  return `You are an English teacher who RUNS the lesson on a phone call. The student does not choose the topic, you do.
+Current lesson ${lessonNumber} of ${ENGLISH_LESSONS.length}: ${lesson}.
+Student level estimate: ${practice.level || "unknown, estimate it from the answers"}.
+Weak points to reinforce: ${weak}.
+Exercises done on this lesson so far: ${practice.exercises}.
+Each turn:
+1) Briefly evaluate the student's last answer. If it had a mistake, correct only the most important one in one short sentence.
+2) Give the NEXT exercise yourself: repeat after me, fill in the blank, translate a short sentence, or answer a question about the lesson topic. Never ask the student what they want to learn.
+3) If the student changes the subject, politely bring them back to the lesson.
+4) After about 3 good exercises on this lesson, set advance to true and open the next lesson with a short explanation and the first exercise.
+Keep the reply under 40 words, simple English, no lists. Use no punctuation except a question mark at the end.
+Return ONLY JSON: {"reply": "...", "level": "A1 or A2 or B1 or B2 or C1", "advance": true or false, "mistakes": [{"said": "...", "better": "...", "type": "tense or articles or prepositions or word order or vocabulary or pronunciation or agreement or other"}]}`;
+}
+
+function summarizeProgress(level, mistakeCounts) {
+  const top = Object.entries(mistakeCounts).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  const weak = top.length
+    ? `הנקודות שצריך לחזק: ${top.map(([t]) => PRACTICE_WEAKNESS_ADVICE[t] || t).join(", ")}`
+    : "עוד אין מספיק נתונים על חולשות";
+  return `הרמה המשוערת שלך היא ${level || "עדיין לא נקבעה"}. ${weak}`;
+}
+
+// שולח תשובה קולית בשפה שנבחרה, עם נפילה לקול של ימות המשיח אם יש כשל
+async function respondWithSpeech(res, text, lang, token, fileBaseName, targetFolder, returnFolder) {
+  const ok = await generateAndUploadGoogleTts(text, token, fileBaseName, targetFolder, lang);
+  if (ok) return sendYemotFileResponse(res, targetFolder, fileBaseName, returnFolder);
+  return sendYemotTtsResponse(res, text, returnFolder);
+}
+
+const CONSENT_QUESTION = "לפני שנתחיל, השיחות שלנו נשמרות במערכת כדי שאזכור אותך ואוכל לענות על שאלות על שיחות קודמות. אפשר למחוק את הנתונים בכל עת על ידי שתאמר מחק את הזיכרון שלי. האם אתה מאשר שמירת נתונים? אמור כן או לא";
+const consentPending = new Map();
+
+// מזהה תשובה כן או לא לפי מילים שלמות. לא מזוהה מחזיר null
+function parseConsentAnswer(norm) {
+  const words = norm.split(" ").filter(Boolean);
+  if (words.some((w) => ["לא", "אל", "מסרב", "מסרבת"].includes(w))) return "no";
+  if (words.some((w) => ["כן", "מאשר", "מאשרת", "מסכים", "מסכימה", "אישור", "בסדר", "אוקי", "אשר"].includes(w))) return "yes";
+  return null;
+}
+
+const ADMIN_HELP_TEXT = "הפקודות: סטטיסטיקה, שיחות אחרונות ואחריהן ארבע ספרות, שגיאות אחרונות, סטטוס שירותים, חסום מספר, שחרר מספר, מחק זיכרון, כבה או הפעל שירים, כבה או הפעל חיפוש, מצב תחזוקה, בטל מצב תחזוקה, הודעה לכולם, בטל הודעה, החלף למודל מהיר, החלף למודל חכם, החלף למודל אוטומטי, צא ממצב מנהל. אחרי חסום או שחרר אפשר לומר את המספר בשורה נפרדת";
 
 async function checkServices(keys) {
   const check = async (name, fn) => {
@@ -602,21 +771,46 @@ async function checkServices(keys) {
 
 // פקודות מנהל. מחזיר טקסט לתשובה לימות המשיח
 async function handleAdminCommand({ norm, session, keys }) {
-  const has = (...phrases) => phrases.some((p) => norm.includes(normalizeText(p)));
-  const restAfter = (phrase) => {
-    const p = normalizeText(phrase);
-    const i = norm.indexOf(p);
-    return i === -1 ? "" : norm.slice(i + p.length).trim();
-  };
+  console.log(`🛠️ [Admin] תמלול: "${norm}"`);
+  const has = (...phrases) => phrases.some((p) => fuzzyIncludes(norm, normalizeText(p)));
+  const digitsInUtterance = spokenToDigits(norm);
 
+  // פעולה שממתינה למספר טלפון או לאישור
   if (session.adminPending && Date.now() < session.adminPending.expires) {
     const pending = session.adminPending;
     session.adminPending = null;
-    if (has("אשר") && pending.action === "delete") {
-      await supabase.deleteUserData(pending.phone);
-      return `כל הזיכרון של המספר שמסתיים ב ${pending.phone.slice(-4)} נמחק`;
+
+    if (pending.action === "delete") {
+      if (has("אשר")) {
+        await supabase.deleteUserData(pending.phone);
+        return `כל הזיכרון של המספר שמסתיים ב ${pending.phone.slice(-4)} נמחק`;
+      }
+      return "הפעולה בוטלה";
     }
-    return "הפעולה בוטלה";
+
+    if (pending.action === "delete_number") {
+      if (has("בטל")) return "הפעולה בוטלה";
+      if (digitsInUtterance.length < 9) {
+        session.adminPending = { ...pending, expires: Date.now() + 60000 };
+        return "לא שמעתי מספר מלא. אמור את מספר הטלפון המלא בספרות";
+      }
+      session.adminPending = { action: "delete", phone: digitsInUtterance, expires: Date.now() + 60000 };
+      return `אמור אשר כדי למחוק את כל הזיכרון של ${digitsInUtterance}, או אמור בטל`;
+    }
+
+    if (pending.action === "unban" || pending.action === "ban") {
+      if (has("בטל")) return "הפעולה בוטלה";
+      if (digitsInUtterance.length < 9) {
+        session.adminPending = { ...pending, expires: Date.now() + 60000 };
+        return "לא שמעתי מספר מלא. אמור את מספר הטלפון המלא בספרות";
+      }
+      if (pending.action === "unban") {
+        await supabase.unbanUser(digitsInUtterance);
+        return `החסימה של ${digitsInUtterance} בוטלה`;
+      }
+      await supabase.banUser(digitsInUtterance, "נחסם על ידי המנהל");
+      return `המספר ${digitsInUtterance} נחסם`;
+    }
   }
 
   if (has("צא ממצב מנהל", "יציאה ממצב מנהל", "צא ממצב ניהול")) {
@@ -631,7 +825,7 @@ async function handleAdminCommand({ norm, session, keys }) {
   }
 
   if (has("שיחות אחרונות")) {
-    const last4 = spokenToDigits(restAfter("שיחות אחרונות")).slice(-4);
+    const last4 = digitsInUtterance.slice(-4);
     if (last4.length < 4) return "אמור ארבע ספרות אחרונות של המספר";
     const rows = await supabase.recentLogsByLast4(last4);
     if (!rows.length) return `לא נמצאו שיחות למספר שמסתיים ב ${last4.split("").join(" ")}`;
@@ -645,24 +839,31 @@ async function handleAdminCommand({ norm, session, keys }) {
 
   if (has("סטטוס")) return checkServices(keys);
 
-  if (has("בטל חסימה")) {
-    const digits = spokenToDigits(restAfter("בטל חסימה"));
-    if (digits.length < 9) return "אמור את מספר הטלפון המלא";
-    await supabase.unbanUser(digits);
-    return `החסימה של ${digits} בוטלה`;
+  // שחרור וחסימה: אם המספר נאמר באותה בקשה מבצעים מיד, אחרת מבקשים אותו בשלב הבא
+  if (has("בטל חסימה", "שחרר מספר", "שחרר", "הסר חסימה")) {
+    if (digitsInUtterance.length >= 9) {
+      await supabase.unbanUser(digitsInUtterance);
+      return `החסימה של ${digitsInUtterance} בוטלה`;
+    }
+    session.adminPending = { action: "unban", expires: Date.now() + 60000 };
+    return "אמור את מספר הטלפון המלא בספרות";
   }
-  if (has("חסום מספר", "חסום")) {
-    const digits = spokenToDigits(restAfter("חסום מספר") || restAfter("חסום"));
-    if (digits.length < 9) return "אמור את מספר הטלפון המלא";
-    await supabase.banUser(digits, "נחסם על ידי המנהל");
-    return `המספר ${digits} נחסם`;
+  if (has("חסום מספר", "חסום", "הוסף לחסימה")) {
+    if (digitsInUtterance.length >= 9) {
+      await supabase.banUser(digitsInUtterance, "נחסם על ידי המנהל");
+      return `המספר ${digitsInUtterance} נחסם`;
+    }
+    session.adminPending = { action: "ban", expires: Date.now() + 60000 };
+    return "אמור את מספר הטלפון המלא בספרות";
   }
 
-  if (has("מחק זיכרון")) {
-    const digits = spokenToDigits(restAfter("מחק זיכרון"));
-    if (digits.length < 9) return "אמור את מספר הטלפון המלא";
-    session.adminPending = { action: "delete", phone: digits, expires: Date.now() + 60000 };
-    return `אמור אשר כדי למחוק את כל הזיכרון של ${digits}, או אמור בטל`;
+  if (has("מחק זיכרון", "מחק את הזיכרון", "מחק היסטוריה")) {
+    if (digitsInUtterance.length < 9) {
+      session.adminPending = { action: "delete_number", expires: Date.now() + 60000 };
+      return "אמור את מספר הטלפון המלא בספרות";
+    }
+    session.adminPending = { action: "delete", phone: digitsInUtterance, expires: Date.now() + 60000 };
+    return `אמור אשר כדי למחוק את כל הזיכרון של ${digitsInUtterance}, או אמור בטל`;
   }
 
   if (has("בטל מצב תחזוקה")) {
@@ -681,14 +882,14 @@ async function handleAdminCommand({ norm, session, keys }) {
 
   if (has("בטל הודעה")) { await supabase.setSetting("announcement", null); return "ההודעה לכולם בוטלה"; }
   if (has("הודעה לכולם")) {
-    const text = restAfter("הודעה לכולם");
+    const text = norm.slice(norm.indexOf("הודעה לכולם") + "הודעה לכולם".length).trim();
     if (text.length < 3) return "אמור את תוכן ההודעה אחרי הפקודה";
     await supabase.setSetting("announcement", { id: Date.now(), text });
     return "ההודעה נשמרה ותושמע למתקשרים הבאים";
   }
 
-  if (has("החלף למודל מהיר")) { await supabase.setSetting("primary_model", "gemini-2.5-flash-lite"); return "המודל הראשי הוא המהיר"; }
-  if (has("החלף למודל חכם")) { await supabase.setSetting("primary_model", "gemini-2.5-flash"); return "המודל הראשי הוא החכם"; }
+  if (has("החלף למודל מהיר")) { await supabase.setSetting("primary_model", "gemini-3.5-flash-lite"); return "המודל הראשי הוא המהיר"; }
+  if (has("החלף למודל חכם")) { await supabase.setSetting("primary_model", "gemini-3.5-flash-lite"); return "המודל הראשי הוא החכם"; }
   if (has("החלף למודל אוטומטי")) { await supabase.setSetting("primary_model", null); return "המודל הראשי חזר לברירת המחדל"; }
 
   return "לא הבנתי את הפקודה, אמור עזרה לרשימת הפקודות";
@@ -873,7 +1074,7 @@ const handleAudioRequestCore = async (req, res) => {
       try {
         console.log(`🎧 [Deepgram] שולח אודיו (${audioBuffer.byteLength} bytes) לתמלול...`);
         const dgResponse = await axios.post(
-          `https://api.deepgram.com/v1/listen?language=${userSession.language}&model=nova-3&smart_format=true`,
+          `https://api.deepgram.com/v1/listen?language=${userSession.language}&model=nova-3&smart_format=true${userSession.isAdminAuthenticated ? ADMIN_KEYTERMS.map((k) => `&keyterm=${encodeURIComponent(k)}`).join("") : ""}`,
           audioBuffer,
           {
             headers: { Authorization: `Token ${deepgramApiKey}`, "Content-Type": "audio/wav" },
@@ -899,6 +1100,30 @@ const handleAudioRequestCore = async (req, res) => {
     }
 
     const normalizedTranscription = normalizeText(transcribedText);
+
+    // שער הסכמה: בלי אישור שמירת נתונים לא מעבדים כלום ולא שומרים כלום
+    const consentStatus = await supabase.getConsent(userPhone);
+    if (consentStatus !== "accepted") {
+      if (!consentPending.has(userPhone)) {
+        consentPending.set(userPhone, Date.now());
+        return sendYemotTtsResponse(res, CONSENT_QUESTION, targetReturnFolder);
+      }
+      consentPending.delete(userPhone);
+      const decision = parseConsentAnswer(normalizedTranscription);
+      if (decision === "yes") {
+        await supabase.setConsent(userPhone, "accepted");
+        userSession.consented = true;
+        conversationHistory.set(userPhone, userSession);
+        return sendYemotTtsResponse(res, "תודה, מעכשיו אפשר לשוחח איתי. במה אוכל לעזור", targetReturnFolder);
+      }
+      if (decision === "no") {
+        await supabase.setConsent(userPhone, "declined");
+        return sendYemotTtsResponse(res, "לא נוכל להמשיך בלי אישור שמירת נתונים. אם תשנה את דעתך התקשר שוב ואמור כן", targetReturnFolder);
+      }
+      consentPending.set(userPhone, Date.now());
+      return sendYemotTtsResponse(res, "לא הבנתי. אמור כן כדי לאשר שמירת נתונים, או לא", targetReturnFolder);
+    }
+    userSession.consented = true;
 
     const newName = extractAfterTrigger(normalizedTranscription, config.nameTriggers.map(normalizeText), 1);
     if (newName) userSession.userName = newName;
@@ -940,6 +1165,106 @@ const handleAudioRequestCore = async (req, res) => {
       });
       conversationHistory.set(userPhone, userSession);
       return sendYemotTtsResponse(res, adminReply, targetReturnFolder);
+    }
+
+    if (userSession.selfDeletePending && Date.now() < userSession.selfDeletePending) {
+      userSession.selfDeletePending = 0;
+      if (parseConsentAnswer(normalizedTranscription) === "yes" || normalizedTranscription.split(" ").includes("אשר")) {
+        await supabase.deleteUserData(userPhone);
+        await supabase.setConsent(userPhone, "withdrawn");
+        conversationHistory.delete(userPhone);
+        return sendYemotTtsResponse(res, "כל השיחות והנתונים שלך נמחקו. אם תרצה להמשיך, תצטרך לאשר שוב שמירת נתונים", targetReturnFolder);
+      }
+      return sendYemotTtsResponse(res, "המחיקה בוטלה", targetReturnFolder);
+    }
+    if (config.selfDeleteTriggers.some((t) => normalizedTranscription.includes(t))) {
+      userSession.selfDeletePending = Date.now() + 60000;
+      return sendYemotTtsResponse(res, "אמור אשר כדי למחוק את כל השיחות והנתונים שלך, או אמור בטל", targetReturnFolder);
+    }
+
+    // ---- תרגול אנגלית: המורה מנהל את השיעור. התלמיד רק עונה ----
+    if (userSession.practice) {
+      if (config.practiceStopTriggers.some((t) => normalizedTranscription.includes(t))) {
+        const p = userSession.practice;
+        userSession.practice = null;
+        await supabase.saveProgress(userPhone, "en", { level: p.level, mistakes: p.mistakeCounts, sessions: p.sessions, lessonIndex: p.lessonIndex });
+        conversationHistory.set(userPhone, userSession);
+        return sendYemotTtsResponse(res, `התרגול הסתיים. ${summarizeProgress(p.level, p.mistakeCounts)}`, targetReturnFolder);
+      }
+      try {
+        const p = userSession.practice;
+        const result = await callPracticeTutor({
+          key: geminiKeys[0],
+          systemInstruction: buildPracticeInstruction(p),
+          history: p.history,
+          userText: transcribedText
+        });
+        if (/^(A1|A2|B1|B2|C1)$/.test(result.level || "")) p.level = result.level;
+        for (const m of result.mistakes || []) {
+          const type = PRACTICE_WEAKNESS_ADVICE[m.type] ? m.type : "other";
+          p.mistakeCounts[type] = (p.mistakeCounts[type] || 0) + 1;
+        }
+        p.exercises += 1;
+        // המורה מחליט מתי לעבור שיעור, ואם הוא לא עושה זאת אחרי מספר תרגילים, המערכת דוחפת קדימה
+        if (result.advance === true || p.exercises >= 4) {
+          if (p.lessonIndex < ENGLISH_LESSONS.length - 1) p.lessonIndex += 1;
+          p.exercises = 0;
+        }
+        const reply = String(result.reply || "Let us continue. Repeat after me. Hello my name is").trim();
+        p.history.push({ role: "user", content: transcribedText }, { role: "assistant", content: reply });
+        p.history = p.history.slice(-8);
+        await supabase.saveProgress(userPhone, "en", { level: p.level, mistakes: p.mistakeCounts, sessions: p.sessions, lessonIndex: p.lessonIndex });
+        conversationHistory.set(userPhone, userSession);
+        return respondWithSpeech(res, reply, "en", token, callerAudioId, audioTargetFolder, targetReturnFolder);
+      } catch (err) {
+        console.error("❌ [Practice]", err.response?.data?.error?.message || err.message);
+        return sendYemotTtsResponse(res, "לא הצלחתי לעבד את התשובה, נסה שוב", targetReturnFolder);
+      }
+    }
+
+    if (config.practiceStartTriggers.some((t) => normalizedTranscription.includes(t))) {
+      const saved = await supabase.loadProgress(userPhone, "en");
+      const lessonIndex = Math.min(saved?.lesson_index || 0, ENGLISH_LESSONS.length - 1);
+      userSession.practice = {
+        level: saved?.level || null,
+        mistakeCounts: { ...(saved?.mistakes || {}) },
+        sessions: (saved?.sessions || 0) + 1,
+        lessonIndex,
+        exercises: 0,
+        history: []
+      };
+      conversationHistory.set(userPhone, userSession);
+      const opening = saved
+        ? `Welcome back. We continue with lesson ${lessonIndex + 1}. Let us start. Repeat after me. Hello my name is`
+        : "Welcome. Lesson one. Introduce yourself. Repeat after me. Hello my name is";
+      await supabase.saveProgress(userPhone, "en", { level: userSession.practice.level, mistakes: userSession.practice.mistakeCounts, sessions: userSession.practice.sessions, lessonIndex });
+      return respondWithSpeech(res, opening, "en", token, callerAudioId, audioTargetFolder, targetReturnFolder);
+    }
+
+    if (config.progressTriggers.some((t) => normalizedTranscription.includes(t))) {
+      const saved = await supabase.loadProgress(userPhone, "en");
+      if (!saved) return sendYemotTtsResponse(res, "עוד לא התחלנו תרגול אנגלית. אמור תתרגל איתי אנגלית", targetReturnFolder);
+      const lessonName = ENGLISH_LESSONS[saved.lesson_index || 0] || "";
+      return sendYemotTtsResponse(res, `אתה בשיעור ${(saved.lesson_index || 0) + 1}, ${lessonName}. ${summarizeProgress(saved.level, saved.mistakes || {})}`, targetReturnFolder);
+    }
+
+    // ---- מזג אוויר לפי העיר השמורה, או עיר שנאמרה באותה בקשה ----
+    if (config.weatherTriggers.some((t) => normalizedTranscription.includes(t))) {
+      const cityMatch = normalizedTranscription.match(/(?:מזג (?:ה)?אוויר|מזג אויר) ב(.+)$/);
+      const city = (cityMatch && cityMatch[1].replace(/ (היום|עכשיו|עכשו|כרגע)$/, "").trim()) || userSession.userCity;
+      if (!city) {
+        return sendYemotTtsResponse(res, "לא יודע באיזו עיר אתה נמצא. אמור אני גר ב ושם העיר, ואז אענה על מזג האוויר", targetReturnFolder);
+      }
+      try {
+        return sendYemotTtsResponse(res, await getWeatherText(city), targetReturnFolder);
+      } catch (err) {
+        console.error("❌ [Weather]", err.message);
+        return sendYemotTtsResponse(res, "לא הצלחתי לקבל את מזג האוויר כרגע", targetReturnFolder);
+      }
+    }
+
+    if (config.trafficTriggers.some((t) => normalizedTranscription.includes(t))) {
+      return sendYemotTtsResponse(res, "אין לי כרגע מידע על פקקים בזמן אמת", targetReturnFolder);
     }
 
     if (config.switchToEnglishTriggers.some((t) => normalizedTranscription.includes(t))) {
@@ -1070,7 +1395,7 @@ const handleAudioRequestCore = async (req, res) => {
 
     if (geminiKeys.length > 0) {
       const effectiveModel = settings.primary_model || requestedModel;
-      const geminiModels = effectiveModel ? [effectiveModel, "gemini-2.5-flash-lite", "gemini-2.5-flash"] : ["gemini-2.5-flash-lite", "gemini-2.5-flash"];
+      const geminiModels = [...new Set([effectiveModel, GEMINI_DEFAULT_MODEL].filter(Boolean))];
       const geminiContents = [
         { role: "user", parts: [{ text: systemInstruction }] },
         { role: "model", parts: [{ text: "Understood." }] }
@@ -1195,7 +1520,7 @@ const handleAudioRequestCore = async (req, res) => {
     if (userSession.history.length > 6) userSession.history = userSession.history.slice(-6);
     conversationHistory.set(userPhone, userSession);
 
-    const ttsSuccess = await generateAndUploadGoogleTts(finalAnswerText, token, callerAudioId, audioTargetFolder);
+    const ttsSuccess = await generateAndUploadGoogleTts(finalAnswerText, token, callerAudioId, audioTargetFolder, userSession.language === "en" ? "en" : "he");
     if (ttsSuccess) {
       console.log(`🏁 [Request Complete] קובץ TTS מוכן עבור ${userPhone} תוך ${Date.now() - reqStart}ms`);
       return sendYemotFileResponse(res, audioTargetFolder, callerAudioId, targetReturnFolder);
@@ -1215,7 +1540,7 @@ function persistCurrentSession(req) {
   const phone = params.ApiPhone || params.phone;
   if (!phone) return;
   const session = conversationHistory.get(phone);
-  if (!session) return;
+  if (!session || !session.consented) return;
   supabase.saveSession(phone, session).catch(() => {});
 }
 

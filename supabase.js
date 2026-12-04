@@ -404,9 +404,88 @@ async function deleteUserData(phone) {
   if (!ENABLED || !phone) return false;
   await Promise.all([
     http.delete("/conversation_logs", { params: { phone: `eq.${phone}` } }),
-    http.delete("/bot_sessions", { params: { phone: `eq.${phone}` } })
+    http.delete("/bot_sessions", { params: { phone: `eq.${phone}` } }),
+    http.delete("/language_progress", { params: { phone: `eq.${phone}` } })
   ]);
   return true;
+}
+
+// ---------- הסכמה לשמירת נתונים (user_consent) ----------
+// סטטוסים: accepted | declined | withdrawn. מסד כבוי = אין שמירה, ולכן אין צורך בהסכמה
+const consentCache = new Map();
+
+async function getConsent(phone) {
+  if (!ENABLED) return "accepted";
+  if (!phone) return null;
+  if (consentCache.has(phone)) return consentCache.get(phone);
+  try {
+    const response = await http.get("/user_consent", {
+      params: { phone: `eq.${phone}`, select: "status", limit: 1 }
+    });
+    const status = response.data?.[0]?.status ?? null;
+    if (status === "accepted") consentCache.set(phone, status);
+    return status;
+  } catch (err) {
+    console.error("❌ [Supabase getConsent]", err.response?.data || err.message);
+    return null;
+  }
+}
+
+async function setConsent(phone, status) {
+  if (!ENABLED || !phone) return false;
+  try {
+    await http.post(
+      "/user_consent",
+      { phone, status, updated_at: new Date().toISOString() },
+      { headers: { Prefer: "resolution=merge-duplicates" }, params: { on_conflict: "phone" } }
+    );
+    if (status === "accepted") consentCache.set(phone, status);
+    else consentCache.delete(phone);
+    return true;
+  } catch (err) {
+    console.error("❌ [Supabase setConsent]", err.response?.data || err.message);
+    return false;
+  }
+}
+
+// ---------- התקדמות בתרגול שפה (language_progress) ----------
+async function loadProgress(phone, language = "en") {
+  if (!ENABLED || !phone) return null;
+  try {
+    const response = await http.get("/language_progress", {
+      params: { phone: `eq.${phone}`, language: `eq.${language}`, select: "level,mistakes,sessions,lesson_index", limit: 1 }
+    });
+    const row = response.data?.[0] || null;
+    console.log(`📚 [Progress] נטען: ${row ? `רמה ${row.level || "?"}, שיעור ${row.lesson_index ?? 0}` : "אין התקדמות שמורה"}`);
+    return row;
+  } catch (err) {
+    console.error("❌ [Supabase loadProgress]", err.response?.data || err.message);
+    return null;
+  }
+}
+
+async function saveProgress(phone, language, { level, mistakes, sessions, lessonIndex }) {
+  if (!ENABLED || !phone) return false;
+  try {
+    await http.post(
+      "/language_progress",
+      {
+        phone,
+        language,
+        level: level || null,
+        mistakes: mistakes || {},
+        sessions: sessions || 0,
+        lesson_index: lessonIndex || 0,
+        updated_at: new Date().toISOString()
+      },
+      { headers: { Prefer: "resolution=merge-duplicates" }, params: { on_conflict: "phone,language" } }
+    );
+    console.log(`💾 [Progress] נשמר: רמה ${level || "?"}, שיעור ${lessonIndex || 0}`);
+    return true;
+  } catch (err) {
+    console.error("❌ [Supabase saveProgress] לא נשמר:", err.response?.data || err.message);
+    return false;
+  }
 }
 
 // שמות הפונקציות נשארו כמו בקוד הקודם כדי שלא ישתנה server.js
@@ -438,5 +517,9 @@ module.exports = {
   ping,
   adminStats,
   recentLogsByLast4,
-  deleteUserData
+  deleteUserData,
+  getConsent,
+  setConsent,
+  loadProgress,
+  saveProgress
 };

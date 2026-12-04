@@ -42,6 +42,16 @@ module.exports = {
     "מה אתה מכיר עלי", "תכיר אותי"
   ].map(normalizeText),
 
+  selfDeleteTriggers: [
+    "מחק את הזיכרון שלי", "מחק את כל השיחות שלי", "מחק את הנתונים שלי", "מחק הכל"
+  ].map(normalizeText),
+
+  practiceStartTriggers: ["תתרגל איתי", "בוא נתרגל", "תלמד אותי אנגלית", "תרגול אנגלית", "תתרגלי איתי"].map(normalizeText),
+  practiceStopTriggers: ["סיים תרגול", "הפסק תרגול", "עצור תרגול", "סיימנו תרגול"].map(normalizeText),
+  progressTriggers: ["מה הרמה שלי", "מה החולשות שלי", "איך אני מתקדם", "איך אני מתקדמת"].map(normalizeText),
+  weatherTriggers: ["מזג אוויר", "מזג האוויר", "מזג אויר", "מה מזג האוויר"].map(normalizeText),
+  trafficTriggers: ["פקקים", "פקק", "עומסי תנועה"].map(normalizeText),
+
   summaryTriggers: [
     "תסכם לי", "תסכמי לי", "סיכום", "מה דיברנו", "על מה דיברנו",
     "מי אני", "איך אני מכיר", "איך אני מתנהג", "תגדיר אותי", "מה אתה מכיר אותי"

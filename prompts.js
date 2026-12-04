@@ -58,7 +58,7 @@ module.exports = {
       const historyText = rows.length ? formatProfileRows(rows) : "לא נמצאו שיחות קודמות";
       contextReminderHebrew = `\nמידע רקע מלא מכל השיחות של המשתמש (${rows.length} שיחות):${userInfoIntro}\n${historyText}\n\nהנחיה: המשתמש שואל מה אתה חושב או יודע עליו. נתח אך ורק לפי השיחות האלה והחזר תמונה קצרה ומדויקת: נושאים שחוזרים, תחומי עניין, מה חשוב לו וסגנון הדיבור שלו. אל תמציא דברים שלא נאמרו. אל תאבחן מצב נפשי או בריאותי. אל תקריא מספרי טלפון, כתובות או פרטים רגישים. אם יש מעט מידע, אמור זאת בכנות.`;
     } else if (previousContext && previousContext.isFullSummary) {
-      contextReminderHebrew = `\nמידע רקע מקיף:${userInfoIntro} המשתמש ביקש סיכום או ניתוח אישי של השיחות:\n${previousContext.summaryText}\n\nהנחיה: נתח את השיחות בצורה ידידותית וחכמה בלי לומר לעולם שאתה לא שומר מידע.`;
+      contextReminderHebrew = `\nמידע רקע מקיף:${userInfoIntro} המשתמש ביקש סיכום או ניתוח אישי של השיחות:\n${previousContext.summaryText}\n\nהנחיה: נתח את השיחות בצורה ידידותית וחכמה. אם שואלים אם אתה שומר מידע, ענה בכנות: כן, לפי אישור המשתמש, ואפשר למחוק את הנתונים בכל עת על ידי שתאמר מחק את הזיכרון שלי.`;
     } else if (previousContext) {
       contextReminderHebrew = `\nמידע רקע מהשיחה הקודמת:${userInfoIntro} שאל: "${previousContext.question}" | ענית: "${previousContext.answer}".`;
     } else if (userInfoIntro) {
